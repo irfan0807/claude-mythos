@@ -1,0 +1,2 @@
+anthropic>=2.22
+pytest>=8
