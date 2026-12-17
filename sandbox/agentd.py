@@ -44,6 +44,14 @@ MAX_BUFFER_BYTES = 20 * 1024 * 1024
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
 
+def safe_join(workdir: Path, rel: str) -> Path | None:
+    """Resolve `rel` under `workdir`, or None if it escapes (path traversal)."""
+    if not rel:
+        return None
+    target = (workdir / rel).resolve()
+    return target if target.is_relative_to(workdir.resolve()) else None
+
+
 class ShellSession:
     """A long-lived bash process. `cd`, `export`, venvs etc. persist between
     commands, which is what the Anthropic bash tool expects."""
@@ -213,11 +221,9 @@ def make_handler(shell: ShellSession, token: str | None, workdir: Path):
 
         def _resolve(self) -> Path | None:
             qs = parse_qs(urlparse(self.path).query)
-            rel = (qs.get("path") or [""])[0]
-            target = (workdir / rel).resolve()
-            if not rel or not target.is_relative_to(workdir.resolve()):
+            target = safe_join(workdir, (qs.get("path") or [""])[0])
+            if target is None:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": "path must be inside the workspace"})
-                return None
             return target
 
         # --- routes --------------------------------------------------------
@@ -287,21 +293,133 @@ def make_handler(shell: ShellSession, token: str | None, workdir: Path):
     return Handler
 
 
+# --------------------------------------------------------------------------
+# Reverse connection: dial OUT to the controller and serve the same ops over
+# a length-prefixed JSON socket. For when the container can't be reached
+# directly (NAT, no published ports).
+# --------------------------------------------------------------------------
+
+def dispatch(op: str, req: dict, shell: ShellSession, workdir: Path) -> dict:
+    """Execute one request and return the response payload (without id/type)."""
+    import base64
+    if op == "ping":
+        return {"ok": True, "result": {"pong": True}}
+    if op == "restart":
+        shell.restart()
+        return {"ok": True, "result": {}}
+    if op == "exec":
+        command = req.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return {"ok": False, "error": "exec needs a non-empty 'command'"}
+        return {"ok": True, "result": shell.run(command, req.get("timeout", DEFAULT_TIMEOUT_S))}
+    if op in ("read_file", "write_file"):
+        target = safe_join(workdir, req.get("path", ""))
+        if target is None:
+            return {"ok": False, "error": "path must be inside the workspace"}
+        if op == "read_file":
+            if not target.is_file():
+                return {"ok": False, "error": "no such file"}
+            return {"ok": True, "result": {"data_b64": base64.b64encode(target.read_bytes()).decode()}}
+        data = base64.b64decode(req.get("data_b64", ""))
+        if len(data) > MAX_UPLOAD_BYTES:
+            return {"ok": False, "error": "file too large"}
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return {"ok": True, "result": {"bytes": len(data)}}
+    return {"ok": False, "error": f"unknown op: {op}"}
+
+
+def _serve_one_connection(sock, shell: ShellSession, workdir: Path) -> None:
+    from common import wire
+    while True:
+        try:
+            req = wire.recv_msg(sock)
+        except wire.ConnectionClosed:
+            return
+        if not isinstance(req, dict) or req.get("type") != "req":
+            wire.send_msg(sock, {"type": "resp", "id": req.get("id") if isinstance(req, dict) else None,
+                                 "ok": False, "error": "expected a req frame"})
+            continue
+        resp = dispatch(req.get("op", ""), req, shell, workdir)
+        wire.send_msg(sock, {"type": "resp", "id": req.get("id"), **resp})
+
+
+def serve_reverse(host: str, port: int, token: str, workdir: Path, *,
+                  tls_server_cert: str | None = None, tls_certfile: str | None = None,
+                  tls_keyfile: str | None = None, retry: bool = True,
+                  connect_timeout: float = 15.0, max_backoff: float = 30.0,
+                  stop_event: "threading.Event | None" = None) -> None:
+    import socket as _socket
+    from common import wire
+
+    tls_ctx = None
+    if tls_server_cert and tls_certfile and tls_keyfile:
+        from common.tls import client_context
+        tls_ctx = client_context(tls_server_cert, tls_certfile, tls_keyfile)
+
+    shell = ShellSession(workdir)
+    backoff = 1.0
+    while stop_event is None or not stop_event.is_set():
+        try:
+            print(f"[agentd] dialing controller at {host}:{port}", flush=True)
+            raw = _socket.create_connection((host, port), timeout=connect_timeout)
+            raw.setsockopt(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE, 1)
+            sock = tls_ctx.wrap_socket(raw, server_hostname=host) if tls_ctx else raw
+            sock.settimeout(None)
+            wire.client_handshake(sock, token)
+            print("[agentd] connected and authenticated; serving commands", flush=True)
+            backoff = 1.0  # reset after a successful connection
+            _serve_one_connection(sock, shell, workdir)
+            print("[agentd] controller closed the connection", flush=True)
+        except wire.AuthError as e:
+            # A token/version mismatch won't fix itself by retrying.
+            print(f"[agentd] handshake refused, not retrying: {e}", flush=True)
+            shell._kill()
+            raise
+        except (OSError, wire.WireError) as e:
+            print(f"[agentd] connection failed: {e}", flush=True)
+        if not retry:
+            break
+        if stop_event is not None and stop_event.wait(backoff):
+            break
+        elif stop_event is None:
+            time.sleep(backoff)
+        backoff = min(backoff * 2, max_backoff)
+    shell._kill()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Command execution daemon for an LLM sandbox")
-    ap.add_argument("--host", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=2024)
+    ap.add_argument("--host", default="0.0.0.0", help="HTTP mode: address to listen on")
+    ap.add_argument("--port", type=int, default=2024, help="HTTP mode: port to listen on")
     ap.add_argument("--workdir", default=os.environ.get("AGENTD_WORKDIR", "/workspace"))
     ap.add_argument("--insecure-no-auth", action="store_true",
-                    help="skip the bearer token check (local testing only)")
+                    help="HTTP mode: skip the bearer token check (local testing only)")
+    ap.add_argument("--reverse", metavar="HOST:PORT",
+                    help="reverse mode: dial out to this controller instead of listening")
+    ap.add_argument("--no-retry", action="store_true", help="reverse mode: don't reconnect on drop")
+    ap.add_argument("--tls-server-cert", help="reverse mode: controller cert to trust (enables TLS)")
+    ap.add_argument("--tls-cert", help="reverse mode: our client certificate")
+    ap.add_argument("--tls-key", help="reverse mode: our client private key")
     args = ap.parse_args()
 
     token = os.environ.pop("AGENTD_TOKEN", None)  # pop: commands must not see it
-    if not token and not args.insecure_no_auth:
-        raise SystemExit("AGENTD_TOKEN is not set (or pass --insecure-no-auth for local testing)")
-
     workdir = Path(args.workdir)
     workdir.mkdir(parents=True, exist_ok=True)
+
+    if args.reverse:
+        if not token:
+            raise SystemExit("AGENTD_TOKEN must be set for reverse mode")
+        host, _, port = args.reverse.rpartition(":")
+        if not host or not port.isdigit():
+            raise SystemExit("--reverse must be HOST:PORT")
+        serve_reverse(host, int(port), token, workdir, retry=not args.no_retry,
+                      tls_server_cert=args.tls_server_cert,
+                      tls_certfile=args.tls_cert, tls_keyfile=args.tls_key)
+        return
+
+    if not token and not args.insecure_no_auth:
+        raise SystemExit("AGENTD_TOKEN is not set (or pass --insecure-no-auth for local testing)")
     shell = ShellSession(workdir)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(shell, token, workdir))
     print(f"[agentd] listening on {args.host}:{args.port}, workdir={workdir}", flush=True)

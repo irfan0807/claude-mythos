@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from host.sandbox import DockerSandbox
+from host.sandbox import DockerSandbox, ReverseDockerSandbox
 
 docker_ok = shutil.which("docker") and subprocess.run(
     ["docker", "info"], capture_output=True).returncode == 0
@@ -24,3 +24,11 @@ def test_no_network_mode_blocks_egress():
     with DockerSandbox(build=False, allow_network=False) as sb:
         r = sb.exec("curl -sS -m 5 https://pypi.org -o /dev/null", timeout=15)
         assert r.exit_code != 0
+
+
+def test_reverse_container_dials_back_and_runs_commands():
+    with ReverseDockerSandbox(build=False) as client:
+        assert client.ping() is True
+        assert client.exec("whoami").output.strip() == "agent"
+        client.write_file("r.txt", b"reverse")
+        assert client.read_file("r.txt") == b"reverse"

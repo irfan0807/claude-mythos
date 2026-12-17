@@ -32,6 +32,7 @@ copy of the setup a Claude Code cloud session uses.
 | Isolation boundary | Docker container, `sandbox/Dockerfile` | Firecracker microVM |
 | In-sandbox daemon | `sandbox/agentd.py` | `process_api` (PID 1, listens on port 2024) |
 | Harness / agent loop | `host/agent.py` | Claude Code itself |
+| Reverse transport (optional) | `common/wire.py`, `host/reverse.py` | container dialing back to a controller |
 | Model | Claude via the Messages API, `bash_20250124` tool | the same |
 | Results stream | `runs/<id>.jsonl` + console | events flushed to the session ingress, shown in the app |
 
@@ -96,6 +97,76 @@ with DockerSandbox() as sandbox:
     print(result.final_text)
     report = sandbox.read_file("report.md")   # fetch files the agent wrote
 ```
+
+## Reverse connection (container dials back to the PC)
+
+By default the PC dials into the container. When the container can't be reached
+directly — it's behind NAT, on another host, or has no published ports — flip
+the direction: the container dials **out** to a listener on your PC, and your
+LLM drives commands back down that same connection. This is the OPC UA
+"ReverseHello" / autossh pattern.
+
+```
+          dials out (outbound only)
+ container ─────────────────────────▶ PC (listener, where the LLM runs)
+  (executes commands)   ◀─────────────  sends commands over the same socket
+```
+
+The TCP roles and the application roles are deliberately opposite: the
+container is the TCP *client* but the command *executor*; the PC is the TCP
+*server* but the command *sender*.
+
+- **Wire protocol** (`common/wire.py`): length-prefixed JSON frames (4-byte
+  big-endian length, max-size capped), with a mutual HMAC challenge-response
+  handshake so the shared token never crosses the wire and neither side's
+  reply can be reflected at the other.
+- **Auth is required.** Over loopback, the HMAC handshake alone is enough. The
+  listener **refuses** a non-loopback bind without either TLS or an explicit
+  `insecure_plaintext=True`, because this channel runs commands in the
+  container.
+- **TLS** (`common/tls.py`, certs from `scripts/gen_certs.sh`): mutual TLS with
+  each side pinning the other's self-signed cert. Encrypts the link and stops a
+  MITM.
+- **Reconnect:** the dialer retries with exponential backoff and resets after a
+  good connection, but stops immediately on an auth/version mismatch.
+
+### Run it
+
+```bash
+# Through the harness (starts a container that dials back, then runs the task):
+python -m host.agent "build and test the project in /workspace" --sandbox reverse
+
+# Standalone demo, plaintext on the local Docker bridge:
+python scripts/reverse_demo.py
+
+# Same demo over mutual TLS:
+./scripts/gen_certs.sh            # writes ./certs/{server,client}.{crt,key}
+python scripts/reverse_demo.py --tls
+```
+
+Start the container yourself (e.g. on another machine) and point it at your PC:
+
+```bash
+export AGENTD_TOKEN=<same token the listener uses>
+python3 /opt/agentd/agentd.py --reverse YOUR_PC_HOST:9000 \
+    --tls-server-cert server.crt --tls-cert client.crt --tls-key client.key
+```
+
+From your own code, the reverse client has the same interface as the HTTP one:
+
+```python
+from host.reverse import ReverseListener
+from host.agent import run_agent
+
+with ReverseListener(token, host="0.0.0.0", port=9000,
+                     tls_certfile="certs/server.crt", tls_keyfile="certs/server.key",
+                     tls_client_cert="certs/client.crt") as listener:
+    client = listener.accept(timeout=120)   # blocks until the container dials in
+    run_agent("your task", client)          # the agent loop, unchanged
+```
+
+The reverse op protocol (PC → container): `ping`, `exec {command, timeout}`,
+`restart`, `read_file {path}`, `write_file {path, data_b64}`.
 
 ## Model settings
 

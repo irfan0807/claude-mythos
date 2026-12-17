@@ -13,7 +13,11 @@ RUN apt-get update \
 RUN useradd --create-home --uid 10001 agent \
  && mkdir -p /workspace && chown agent:agent /workspace
 
-COPY agentd.py /opt/agentd/agentd.py
+# Build from the repo root:  docker build -f sandbox/Dockerfile -t llm-sandbox:latest .
+COPY sandbox/agentd.py /opt/agentd/agentd.py
+# The wire protocol, shared with the host; importable because /opt/agentd is
+# the script's directory and so is on sys.path.
+COPY common/ /opt/agentd/common/
 
 USER agent
 WORKDIR /workspace

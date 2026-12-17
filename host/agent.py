@@ -24,7 +24,7 @@ from typing import Any, Callable, TextIO
 
 import anthropic
 
-from .sandbox import DockerSandbox, LocalSandbox, SandboxClient, SandboxError
+from .sandbox import DockerSandbox, LocalSandbox, ReverseDockerSandbox, SandboxClient, SandboxError
 
 MODEL = "claude-opus-5-5"
 # Anthropic-defined bash tool: the model already knows its schema
@@ -213,8 +213,9 @@ def _ask_approval(command: str) -> bool:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Let Claude run commands in a sandbox container.")
     ap.add_argument("task", help="what you want done, in plain language")
-    ap.add_argument("--sandbox", choices=["docker", "local"], default="docker",
-                    help="docker (isolated, default) or local (agentd as a subprocess: NOT isolated)")
+    ap.add_argument("--sandbox", choices=["docker", "local", "reverse"], default="docker",
+                    help="docker (host dials in, default); reverse (container dials back to the "
+                         "host); local (agentd as a subprocess: NOT isolated)")
     ap.add_argument("--workdir", default="./workspace", help="workspace for --sandbox local")
     ap.add_argument("--image", default="llm-sandbox:latest")
     ap.add_argument("--no-network", action="store_true", help="docker only: no outbound network")
@@ -229,8 +230,12 @@ def main(argv: list[str] | None = None) -> int:
     session_id = f"run_{uuid.uuid4().hex[:12]}"
     log = EventLog(path=Path(args.log or f"runs/{session_id}.jsonl"), session_id=session_id)
 
-    box = (LocalSandbox(args.workdir) if args.sandbox == "local"
-           else DockerSandbox(args.image, allow_network=not args.no_network))
+    if args.sandbox == "local":
+        box = LocalSandbox(args.workdir)
+    elif args.sandbox == "reverse":
+        box = ReverseDockerSandbox(args.image)
+    else:
+        box = DockerSandbox(args.image, allow_network=not args.no_network)
     try:
         with box as sandbox:
             result = run_agent(args.task, sandbox, model=args.model, effort=args.effort,

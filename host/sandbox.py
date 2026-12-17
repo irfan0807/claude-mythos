@@ -9,10 +9,13 @@ provides NO isolation.
 from __future__ import annotations
 
 import json
+import os
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -20,8 +23,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-AGENTD_PATH = Path(__file__).resolve().parent.parent / "sandbox" / "agentd.py"
-DOCKERFILE_DIR = AGENTD_PATH.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
+AGENTD_PATH = REPO_ROOT / "sandbox" / "agentd.py"
+DOCKERFILE = REPO_ROOT / "sandbox" / "Dockerfile"
 
 
 class SandboxError(RuntimeError):
@@ -130,8 +134,8 @@ class DockerSandbox:
 
     def __enter__(self) -> SandboxClient:
         if self.build:
-            subprocess.run(["docker", "build", "-q", "-t", self.image, str(DOCKERFILE_DIR)],
-                           check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["docker", "build", "-q", "-f", str(DOCKERFILE), "-t", self.image,
+                            str(REPO_ROOT)], check=True, stdout=subprocess.DEVNULL)
         token = secrets.token_urlsafe(32)
         cmd = [
             "docker", "run", "-d", "--rm",
@@ -169,6 +173,87 @@ class DockerSandbox:
             subprocess.run(["docker", "rm", "-f", self.container_id],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.container_id = None
+
+
+class ReverseDockerSandbox:
+    """Like DockerSandbox, but the container DIALS BACK to a listener on this
+    host instead of exposing a port. Use when the container can't be reached
+    directly. Yields a client with the same interface as SandboxClient.
+
+    The listener must bind an address the container can reach (the Docker
+    bridge gateway, not loopback), so without TLS it needs `insecure_plaintext`
+    — acceptable for a container on this host's own bridge. Pass the cert paths
+    from scripts/gen_certs.sh to encrypt instead.
+    """
+
+    def __init__(self, image: str = "llm-sandbox:latest", *, memory: str = "1g",
+                 pids: int = 256, accept_timeout: float = 30.0, build: bool = True,
+                 tls_cert_dir: str | None = None):
+        # tls_cert_dir, if given, holds server.{crt,key} and client.{crt,key}
+        # from scripts/gen_certs.sh. It is mounted read-only into the container.
+        self.image, self.memory, self.pids = image, memory, pids
+        self.accept_timeout, self.build = accept_timeout, build
+        self.tls_cert_dir = Path(tls_cert_dir).resolve() if tls_cert_dir else None
+        self.container_id: str | None = None
+        self._listener = None
+        self._mount_dir: str | None = None
+
+    def __enter__(self):
+        # Imported here so host.sandbox has no hard dependency on the reverse stack.
+        from .reverse import ReverseListener
+        if self.build:
+            subprocess.run(["docker", "build", "-q", "-f", str(DOCKERFILE), "-t", self.image,
+                            str(REPO_ROOT)], check=True, stdout=subprocess.DEVNULL)
+        token = secrets.token_urlsafe(32)
+        d = self.tls_cert_dir
+        self._listener = ReverseListener(
+            token, host="0.0.0.0", port=0, insecure_plaintext=d is None,
+            tls_certfile=str(d / "server.crt") if d else None,
+            tls_keyfile=str(d / "server.key") if d else None,
+            tls_client_cert=str(d / "client.crt") if d else None)
+        self._listener.__enter__()
+
+        reverse_cmd = ["python3", "/opt/agentd/agentd.py", "--reverse",
+                       f"host.docker.internal:{self._listener.port}", "--workdir", "/workspace"]
+        mounts = []
+        if d is not None:
+            # Copy only the three files the dialer needs (not server.key) into a
+            # temp dir the container's unprivileged user can read, and mount that.
+            self._mount_dir = tempfile.mkdtemp(prefix="llm-sandbox-certs-")
+            os.chmod(self._mount_dir, 0o755)  # the container user must traverse it
+            for name in ("server.crt", "client.crt", "client.key"):
+                dst = Path(self._mount_dir) / name
+                shutil.copyfile(d / name, dst)
+                os.chmod(dst, 0o644)
+            mounts = ["-v", f"{self._mount_dir}:/certs:ro"]
+            reverse_cmd += ["--tls-server-cert", "/certs/server.crt",
+                            "--tls-cert", "/certs/client.crt", "--tls-key", "/certs/client.key"]
+        cmd = [
+            "docker", "run", "-d", "--rm",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--memory", self.memory, "--pids-limit", str(self.pids),
+            "--add-host", "host.docker.internal:host-gateway",
+            "-e", f"AGENTD_TOKEN={token}", *mounts,
+            self.image, *reverse_cmd,
+        ]
+        self.container_id = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
+        try:
+            return self._listener.accept(timeout=self.accept_timeout)
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, *exc) -> None:
+        if self.container_id:
+            subprocess.run(["docker", "rm", "-f", self.container_id],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.container_id = None
+        if self._listener:
+            self._listener.__exit__(*exc)
+            self._listener = None
+        if self._mount_dir:
+            shutil.rmtree(self._mount_dir, ignore_errors=True)
+            self._mount_dir = None
 
 
 class LocalSandbox:
